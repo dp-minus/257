@@ -1,35 +1,67 @@
 import argparse
-import matplotlib
+import os
+import sys
 import numpy as np
 import pandas as pd
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
-from sklearn.ensemble import IsolationForest
+from sklearn.ensemble import GradientBoostingClassifier, RandomForestClassifier
 from sklearn.impute import SimpleImputer
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import (average_precision_score, f1_score, precision_score, recall_score, roc_auc_score)
-from sklearn.neighbors import LocalOutlierFactor
 from sklearn.preprocessing import StandardScaler
 
-from features import load_dataset
+from features import load_dataset, level_challenge, ppd_features
+
+#ADBench provides the detectors
+ADB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "external", "ADBench")
+sys.path.insert(0, ADB)
+from adbench.baseline.PyOD import PYOD
 
 FOLDS = range(1, 6)
+DETECTORS = ["IForest", "LOF", "ECOD"]
+#the 14 columns the first version of features.py produced, used for the legacy end_day comparison
+OLD_COLS = ["n_plays", "win_rate", "avg_duration", "duration_std", "avg_retry", "retry_std", "retry_frac",
+            "n_levels", "n_levels_won", "n_sessions", "avg_session_depth", "max_fail_streak", "n_stuck_levels",
+            "plays_per_level"]
+#heavy tailed, non-negative columns get log1p before scaling
+LOG_COLS = ["n_plays", "avg_duration", "duration_std", "avg_retry", "retry_std", "n_levels", "n_levels_won",
+            "max_level", "level_span", "n_sessions", "avg_session_depth", "max_fail_streak", "n_stuck_levels",
+            "plays_per_level", "plays_per_session", "avg_items"]
+
+def get_classifiers(seed):
+    #LR is the original baseline; RF and GBDT use the hyper-parameters from the DAF README (basic features)
+    return {
+        "LR": LogisticRegression(max_iter=1000, class_weight="balanced", random_state=seed),
+        "RF": RandomForestClassifier(n_estimators=500, max_depth=12, random_state=seed, n_jobs=-1),
+        "GBDT": GradientBoostingClassifier(n_estimators=500, subsample=0.9, max_depth=6, learning_rate=0.3, random_state=seed),
+    }
 
 def prep(X_train, X_test):
+    X_train, X_test = X_train.copy(), X_test.copy()
+    for c in LOG_COLS:
+        if c in X_train.columns:
+            X_train[c] = np.log1p(X_train[c])
+            X_test[c] = np.log1p(X_test[c])
     imp = SimpleImputer(strategy="median").fit(X_train)
     sc = StandardScaler().fit(imp.transform(X_train))
     return sc.transform(imp.transform(X_train)), sc.transform(imp.transform(X_test))
 
-def anomaly_scores(Xtr, Xte, seed):
-    iso = IsolationForest(n_estimators=200, random_state=seed).fit(Xtr)
-    lof = LocalOutlierFactor(n_neighbors=35, novelty=True).fit(Xtr)
-    return {
-        "iforest": (-iso.score_samples(Xtr), -iso.score_samples(Xte)),
-        "lof": (-lof.score_samples(Xtr), -lof.score_samples(Xte)),
-    }
+def anomaly_scores(Xtr, Xte, seed, names=DETECTORS):
+    #unsupervised: ADBench's PYOD wrapper gets an all-zero label vector, churn labels never reach it
+    out = {}
+    for name in names:
+        det = PYOD(seed=seed, model_name=name)
+        det.fit(Xtr, np.zeros(len(Xtr)))
+        #train scores come from the fit itself (LOF leaves the point out), test scores from decision_function
+        out[name] = (det.model.decision_scores_, det.predict_score(Xte))
+    return out
 
-def eval(Xtr, ytr, Xte, yte, seed):
-    clf = LogisticRegression(max_iter=1000, class_weight="balanced", random_state=seed)
+def check_direction(Xtr, seed):
+    #higher score must mean more anomalous: planted far-away rows should outscore the data itself
+    far = Xtr[:20] + 15.0
+    for name, (s_tr, s_far) in anomaly_scores(Xtr, far, seed).items():
+        assert s_far.mean() > np.median(s_tr), f"{name}: score direction looks wrong"
+
+def evaluate(Xtr, ytr, Xte, yte, clf):
     clf.fit(Xtr, ytr)
     prob = clf.predict_proba(Xte)[:, 1]
     pred = (prob >= 0.5).astype(int)
@@ -41,101 +73,81 @@ def eval(Xtr, ytr, Xte, yte, seed):
         "f1": f1_score(yte, pred),
     }
 
-def run_f(X, y, fold, data_dir):
+def split_ids(data_dir, fold):
     folder = f"{data_dir}/dataset_split/fold-{fold}"
-    train_ids = np.load(f"{folder}/train.uid.npy")
-    test_ids = np.load(f"{folder}/dev.uid.npy")
-    Xtr_raw, ytr = X.loc[train_ids], y.loc[train_ids]
-    Xte_raw, yte = X.loc[test_ids], y.loc[test_ids]
-    Xtr, Xte = prep(Xtr_raw, Xte_raw)
+    return np.load(f"{folder}/train.uid.npy"), np.load(f"{folder}/dev.uid.npy")
+
+def fold_features(X, window, train_ids, use_ppd):
+    #PPD level challenge is learned from the training players only, then applied to everybody
+    if not use_ppd:
+        return X
+    ppd = ppd_features(window, level_challenge(window, train_ids))
+    return X.join(ppd)
+
+def run_fold(X, y, window, fold, data_dir, use_ppd):
+    train_ids, test_ids = split_ids(data_dir, fold)
+    assert len(set(train_ids) & set(test_ids)) == 0, "player in both train and test"
+    Xf = fold_features(X, window, train_ids, use_ppd)
+    Xtr, Xte = prep(Xf.loc[train_ids], Xf.loc[test_ids])
+    ytr, yte = y.loc[train_ids], y.loc[test_ids]
+    check_direction(Xtr, fold)
     scores = anomaly_scores(Xtr, Xte, fold)
-    rows = [{"fold": fold, "model": "baseline", **eval(Xtr, ytr, Xte, yte, fold)}]
-    for name, (s_tr, s_te) in scores.items():
-        Xtr_e = np.column_stack([Xtr, s_tr])
-        Xte_e = np.column_stack([Xte, s_te])
-        rows.append({"fold": fold, "model": f"baseline+{name}", **eval(Xtr_e, ytr, Xte_e, yte, fold)})
-    anomaly_auc = {n: roc_auc_score(yte, s[1]) for n, s in scores.items()}
-    return rows, (Xtr_raw, ytr, yte, scores), anomaly_auc
+    rows = []
+    for cname in get_classifiers(fold):
+        rows.append({"fold": fold, "classifier": cname, "model": "baseline",
+                     **evaluate(Xtr, ytr, Xte, yte, get_classifiers(fold)[cname])})
+        for det, (s_tr, s_te) in scores.items():
+            Xtr_e = np.column_stack([Xtr, s_tr])
+            Xte_e = np.column_stack([Xte, s_te])
+            rows.append({"fold": fold, "classifier": cname, "model": f"baseline+{det}",
+                         **evaluate(Xtr_e, ytr, Xte_e, yte, get_classifiers(fold)[cname])})
+    #anomaly score on its own against churn (higher score = more anomalous, so >0.5 means anomalies churn more)
+    alone = [{"fold": fold, "detector": d, "roc_auc_vs_churn": roc_auc_score(yte, s[1])} for d, s in scores.items()]
+    return rows, alone
 
-def plot_dist(s_tr, s_te, out):
-    plt.figure(figsize=(6, 4))
-    plt.hist(s_tr, bins=40, alpha=0.6, label="train", density=True)
-    plt.hist(s_te, bins=40, alpha=0.6, label="test", density=True)
-    plt.xlabel("Isolation Forest anomaly score")
-    plt.ylabel("density")
-    plt.legend()
-    plt.tight_layout()
-    plt.savefig(out, dpi=150)
-    plt.close()
-
-def plot_vs_churn(score, y, out):
-    fig, ax = plt.subplots(1, 2, figsize=(10, 4))
-    ax[0].boxplot([score[y == 0], score[y == 1]], tick_labels=["retained", "churned"])
-    ax[0].set_ylabel("anomaly score")
-    decile = pd.qcut(pd.Series(score).rank(method="first"), 10, labels=False)
-    rate = pd.Series(y).groupby(decile.values).mean()
-    ax[1].bar(rate.index + 1, rate.values)
-    ax[1].set_xlabel("anomaly score decile (10 = most anomalous)")
-    ax[1].set_ylabel("churn rate")
-    plt.tight_layout()
-    plt.savefig(out, dpi=150)
-    plt.close()
-    return rate
-
-def plot_compare(summary, out):
-    metrics = ["roc_auc", "pr_auc", "precision", "recall", "f1"]
-    mean = summary.xs("mean", axis=1, level=1)[metrics]
-    std = summary.xs("std", axis=1, level=1)[metrics]
-    ax = mean.T.plot.bar(yerr=std.T, figsize=(8, 4), rot=0, capsize=2)
-    ax.set_ylabel("score (mean over splits)")
-    plt.tight_layout()
-    plt.savefig(out, dpi=150)
-    plt.close()
-
-def feature_differences(X, score, top=0.1):
-    flagged = score >= np.quantile(score, 1 - top)
-    Xs = (X - X.mean()) / X.std()
-    diff = Xs[flagged].mean() - Xs[~flagged].mean()
-    return diff.sort_values(key=abs, ascending=False)
-
-def write_analysis(out_dir, n, churn, summary, a_auc, rate, diff, s_te, yte):
-    lines = [f"Players: {n}, churn rate: {churn:.3f}", ""]
-    lines.append("Anomaly score alone vs churn (held-out ROC-AUC, mean over folds):")
-    for name, v in a_auc.items():
-        lines.append(f"  {name}: {v:.3f}")
-    lines.append(f"Mean iforest score (fold 1 held-out), churned: {s_te[yte == 1].mean():.3f}, "f"retained: {s_te[yte == 0].mean():.3f}")
-    lines.append("Churn rate by iforest score decile (fold 1 held-out): "+ ", ".join(f"{r:.2f}" for r in rate.values))
-    lines += ["", "Standardized feature difference, top 10% anomalous vs rest (fold 1 train):"]
-    lines += [f"  {k}: {v:+.2f}" for k, v in diff.head(6).items()]
-    lines += ["", "Churn prediction (mean/std over 5 folds):", summary.round(3).to_string()]
-    text = "\n".join(lines)
-    with open(f"{out_dir}/analysis.txt", "w") as f:
-        f.write(text)
-    print(text)
+def run_setting(data_dir, cutoff, use_ppd, out_dir, tag):
+    X, y, window = load_dataset(data_dir, cutoff)
+    if cutoff == "end_day":
+        X = X[OLD_COLS]
+    print(f"[{tag}] {len(X)} players, {X.shape[1]} base features, churn rate {y.mean():.3f}")
+    rows, alone = [], []
+    for fold in FOLDS:
+        r, a = run_fold(X, y, window, fold, data_dir, use_ppd)
+        rows += r
+        alone += a
+        print(f"[{tag}] fold {fold} done")
+    metrics = pd.DataFrame(rows)
+    metrics.insert(0, "setting", tag)
+    alone = pd.DataFrame(alone)
+    alone.insert(0, "setting", tag)
+    return metrics, alone
 
 def main(data_dir, out_dir):
-    X, y = load_dataset(data_dir)
-    print(f"{len(X)} players, churn rate {y.mean():.3f}")
-    all_rows, anomaly_aucs = [], []
-    for fold in FOLDS:
-        rows, parts, a_auc = run_f(X, y, fold, data_dir)
-        all_rows += rows
-        anomaly_aucs.append(a_auc)
-        if fold == 1:
-            first = parts
-    metrics = pd.DataFrame(all_rows)
+    os.makedirs(out_dir, exist_ok=True)
+    #(name, cutoff, use DAF PPD features)
+    settings = [
+        ("day3_basic", 3, False),
+        ("day3_ppd", 3, True),
+        ("day7_basic", 7, False),
+        ("day7_ppd", 7, True),
+        ("legacy_end_day_basic", "end_day", False),
+    ]
+    all_m, all_a = [], []
+    for tag, cutoff, use_ppd in settings:
+        m, a = run_setting(data_dir, cutoff, use_ppd, out_dir, tag)
+        all_m.append(m)
+        all_a.append(a)
+    metrics = pd.concat(all_m)
     metrics.to_csv(f"{out_dir}/metrics_per_fold.csv", index=False)
-    summary = metrics.drop(columns="fold").groupby("model").agg(["mean", "std"])
+    cols = ["roc_auc", "pr_auc", "precision", "recall", "f1"]
+    summary = metrics.groupby(["setting", "classifier", "model"])[cols].agg(["mean", "std"])
     summary.to_csv(f"{out_dir}/metrics_summary.csv")
-    plot_compare(summary, f"{out_dir}/model_comparison.png")
-    Xtr_raw, ytr, yte, scores = first
-    s_tr, s_te = scores["iforest"]
-    plot_dist(s_tr, s_te, f"{out_dir}/anomaly_distribution.png")
-    rate = plot_vs_churn(s_te, yte.values, f"{out_dir}/anomaly_vs_churn.png")
-    diff = feature_differences(Xtr_raw.reset_index(drop=True), s_tr)
-    diff.to_csv(f"{out_dir}/anomalous_feature_differences.csv", header=["std_diff"])
-    a_auc = pd.DataFrame(anomaly_aucs).mean()
-    write_analysis(out_dir, len(X), y.mean(), summary, a_auc, rate, diff, s_te, yte.values)
+    alone = pd.concat(all_a)
+    alone.to_csv(f"{out_dir}/anomaly_alone_per_fold.csv", index=False)
+    alone.groupby(["setting", "detector"])["roc_auc_vs_churn"].agg(["mean", "std"]).to_csv(
+        f"{out_dir}/anomaly_alone_summary.csv")
+    print(summary.round(3).to_string())
+    print(alone.groupby(["setting", "detector"])["roc_auc_vs_churn"].mean().round(3).to_string())
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
